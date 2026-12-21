@@ -1,9 +1,9 @@
 diff --git a/drivers/115_open/batch.go b/drivers/115_open/batch.go
 new file mode 100644
-index 0000000..a9b7656
+index 0000000..70fb128
 --- /dev/null
 +++ b/drivers/115_open/batch.go
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,207 @@
 +package _115_open
 +
 +import (
@@ -18,7 +18,6 @@ index 0000000..a9b7656
 +
 +	sdk "github.com/OpenListTeam/115-sdk-go"
 +	"github.com/OpenListTeam/OpenList/v4/internal/model"
-+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 +)
 +
 +// BatchList is a file enumeration for shallow trees. Never use negative
@@ -54,7 +53,7 @@ index 0000000..a9b7656
 +	return r, nil
 +}
 +
-+func (read batchRead) list(ctx context.Context, cid string, recursive bool) ([]*Obj, error) {
++func (read batchRead) list(ctx context.Context, cid string, recursive bool, segment string) ([]*Obj, error) {
 +	out := make([]*Obj, 0)
 +	total := int64(-1)
 +	ids := map[string]bool{}
@@ -80,12 +79,17 @@ index 0000000..a9b7656
 +		for i := range res.Data {
 +			f := (*Obj)(&res.Data[i])
 +			name := [2]string{f.Pid, f.Fn}
-+			if f.Fid == "" || f.Fid == cid || f.Pid == "" || ids[f.Fid] || names[name] ||
-+				(f.Fc != "1" && f.Fc != "0") || (recursive && f.IsDir()) || (!recursive && f.Pid != cid) ||
-+				f.Fn == "" || f.Fn == "." || f.Fn == ".." || badSegment.MatchString(f.Fn) ||
-+				utils.MappingName(f.Fn) != f.Fn || f.Isp != 0 ||
-+				(!f.IsDir() && (f.FS < 0 || !safeSHA1.MatchString(f.Sha1))) {
++			if f.Fid == "" || f.Fid == cid || f.Pid == "" || ids[f.Fid] ||
++				(f.Fc != "1" && f.Fc != "0") || (recursive && f.IsDir()) || (!recursive && f.Pid != cid) {
 +				return nil, errBatchPage
++			}
++			// Get uses raw names for this driver. At an ancestor only the
++			// requested segment belongs to the scan, never unrelated siblings.
++			if segment == "" || f.Fn == segment {
++				if names[name] || f.Fn == "" || f.Fn == "." || f.Fn == ".." || badSegment.MatchString(f.Fn) ||
++					f.Isp != 0 || (!f.IsDir() && (f.FS < 0 || !safeSHA1.MatchString(f.Sha1))) {
++					return nil, errBatchPage
++				}
 +			}
 +			ids[f.Fid] = true
 +			names[name] = true
@@ -105,7 +109,7 @@ index 0000000..a9b7656
 +		if segment == "" {
 +			continue
 +		}
-+		parent, err := read.list(ctx, cid, false)
++		parent, err := read.list(ctx, cid, false, segment)
 +		if err != nil {
 +			return nil, err
 +		}
@@ -120,11 +124,11 @@ index 0000000..a9b7656
 +			return nil, errBatchPage
 +		}
 +	}
-+	dirs, err := read.list(ctx, cid, false)
++	dirs, err := read.list(ctx, cid, false, "")
 +	if err != nil {
 +		return nil, err
 +	}
-+	files, err := read.list(ctx, cid, true)
++	files, err := read.list(ctx, cid, true, "")
 +	if err != nil {
 +		return nil, err
 +	}
@@ -209,23 +213,65 @@ index 0000000..a9b7656
 +}
 diff --git a/drivers/115_open/batch_test.go b/drivers/115_open/batch_test.go
 new file mode 100644
-index 0000000..cef64c5
+index 0000000..bfaf94b
 --- /dev/null
 +++ b/drivers/115_open/batch_test.go
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,156 @@
 +package _115_open
 +
 +import (
 +	"context"
++	"encoding/json"
 +	"errors"
++	"io"
++	"net/http"
 +	"strconv"
 +	"strings"
 +	"testing"
 +
 +	sdk "github.com/OpenListTeam/115-sdk-go"
++	"golang.org/x/time/rate"
 +)
 +
 +type testRow = sdk.GetFilesResp_File
++
++type batchTransport func(*http.Request) (*http.Response, error)
++
++func (f batchTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
++
++func TestBatchSDK(t *testing.T) {
++	read := mockTree(nil)
++	calls := 0
++	transport := batchTransport(func(req *http.Request) (*http.Response, error) {
++		q := req.URL.Query()
++		calls++
++		if req.Method != "GET" || q.Get("limit") != "200" || q.Get("offset") != "0" ||
++			q.Has("type") || q.Has("suffix") || q.Get("cur") != q.Get("show_dir") {
++			t.Fatalf("unexpected query %v", q)
++		}
++		r, err := read(req.Context(), q.Get("cid"), q.Get("cur") == "0", 0)
++		if err != nil {
++			return nil, err
++		}
++		b, err := json.Marshal(r)
++		if err != nil {
++			return nil, err
++		}
++		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(string(b))), Request: req}, nil
++	})
++	d := &Open115{client: sdk.New().SetHttpClient(&http.Client{Transport: transport})}
++	d.RootFolderID = "0"
++	d.PageSize = 200
++	d.limiter = rate.NewLimiter(rate.Inf, 1)
++	pages, err := d.BatchList(t.Context(), "/shows")
++	if err != nil || calls != 6 || len(pages) != 3 {
++		t.Fatalf("calls=%d err=%v", calls, err)
++	}
++	d.limiter = rate.NewLimiter(0, 0)
++	if _, err = d.BatchList(t.Context(), "/shows"); err == nil || calls != 6 {
++		t.Fatal("driver limiter bypassed")
++	}
++}
 +
 +func mockTree(change func(int, string, bool, *sdk.GetFilesResp)) batchRead {
 +	round := 0
@@ -261,6 +307,21 @@ index 0000000..cef64c5
 +	pages, err := read.stable(t.Context(), "0", "/shows")
 +	if err != nil || len(pages) != 3 || len(pages[""]) != 2 || pages["A"][0].GetID() != "4" || pages["B"][0].GetID() != "5" {
 +		t.Fatalf("%v: %v", pages, err)
++	}
++}
++
++func TestBatchAncestorScope(t *testing.T) {
++	for _, sibling := range []string{"unrelated", "shows"} {
++		read := mockTree(func(_ int, id string, _ bool, r *sdk.GetFilesResp) {
++			if id == "0" {
++				r.Data = append(r.Data, testRow{Fid: "99", Pid: id, Fn: sibling, Fc: "0", Isp: 1})
++				r.Count++
++			}
++		})
++		_, err := read.stable(t.Context(), "0", "/shows")
++		if (err != nil) != (sibling == "shows") {
++			t.Fatalf("%s: %v", sibling, err)
++		}
 +	}
 +}
 +func TestBatchAbort(t *testing.T) {
@@ -314,82 +375,315 @@ index 0000000..cef64c5
 +}
 diff --git a/drivers/strm/batch.go b/drivers/strm/batch.go
 new file mode 100644
-index 0000000..8c2cf41
+index 0000000..d48a9c7
 --- /dev/null
 +++ b/drivers/strm/batch.go
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,271 @@
 +package strm
 +
 +import (
 +	"context"
++	"crypto/rand"
++	"crypto/sha1"
++	"encoding/hex"
 +	"errors"
++	"io"
++	"math"
++	"os"
 +	"path"
 +	"path/filepath"
 +	"strings"
 +
 +	"github.com/OpenListTeam/OpenList/v4/internal/model"
++	"github.com/OpenListTeam/OpenList/v4/internal/stream"
++	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
++	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 +)
 +
-+// PrepareBatch uses the regular converter and generator, without any pruning.
-+// Validate every destination before allowing the first write.
++type batchTarget struct {
++	obj model.Obj
++	sha string // The provider's SHA-1 for a downloaded sidecar. Never used for generated links.
++}
++
++func batchSegment(s string) bool {
++	return len(s) <= 255 && s != "." && filepath.IsLocal(s) && !strings.ContainsAny(s, "/\\\x00")
++}
++
++// PrepareBatch uses the same conversion and signing as normal refresh, without
++// pruning. Validate all names and existing destinations before the first write.
 +func (d *Strm) PrepareBatch(ctx context.Context, root string, pages map[string][]model.Obj) (func() error, error) {
-+	if d.Paths != root || !d.SaveStrmToLocal || !filepath.IsAbs(d.SaveStrmLocalPath) || d.SaveLocalMode != SaveLocalUpdateMode {
++	save := filepath.FromSlash(d.SaveStrmLocalPath)
++	kind := path.Base(root)
++	if d.Paths != root || !d.SaveStrmToLocal || !filepath.IsAbs(save) || filepath.Clean(save) != save ||
++		d.SaveLocalMode != SaveLocalUpdateMode || !batchSegment(kind) || len(pages[""]) == 0 {
 +		return nil, errors.New("a single update-mode storage is required")
 +	}
-+	outputs := map[string]bool{}
-+	type target struct {
-+		obj model.Obj
-+		dst string
-+	}
-+	var targets []target
-+	for sub, items := range pages {
-+		parent := path.Join(d.SaveStrmLocalPath, path.Base(root), sub)
-+		for _, obj := range d.convert2strmObjs(ctx, path.Join(root, sub), items) {
-+			name := obj.GetName()
-+			dest := path.Join(parent, name)
-+			if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || outputs[dest] {
-+				return nil, errors.New("ambiguous output")
-+			}
-+			outputs[dest] = true
-+			targets = append(targets, target{obj, dest})
++	dirs := map[string][]batchTarget{"": nil}
++	for _, entry := range pages[""] {
++		if entry.IsDir() {
++			dirs[entry.GetName()] = nil
 +		}
 +	}
-+	return func() error {
-+		for _, file := range targets {
-+			if err := ctx.Err(); err != nil {
-+				return err
++	if len(pages) != len(dirs) {
++		return nil, errors.New("incomplete batch")
++	}
++	for sub, items := range pages {
++		if _, ok := dirs[sub]; !ok || (sub != "" && !batchSegment(sub)) {
++			return nil, errors.New("invalid batch directory")
++		}
++		hashes := make(map[string]string)
++		for _, obj := range items {
++			if !batchSegment(obj.GetName()) || (sub != "" && obj.IsDir()) {
++				return nil, errors.New("invalid batch entry")
 +			}
-+			if err := generateStrm(ctx, d, file.obj, file.dst); err != nil {
++			hashes[obj.GetName()] = obj.GetHash().GetHash(utils.SHA1)
++		}
++		outputs := make(map[string]bool)
++		for _, obj := range d.convert2strmObjs(ctx, path.Join(root, sub), items) {
++			name := obj.GetName()
++			if !batchSegment(name) || outputs[name] {
++				return nil, errors.New("ambiguous output")
++			}
++			outputs[name] = true
++			if obj.IsDir() {
++				continue
++			}
++			target := batchTarget{obj: obj}
++			if obj.GetID() != "strm" {
++				target.sha = strings.ToLower(hashes[name])
++				if b, err := hex.DecodeString(target.sha); err != nil || len(b) != sha1.Size {
++					return nil, errors.New("missing sidecar digest")
++				}
++			}
++			dirs[sub] = append(dirs[sub], target)
++		}
++	}
++
++	run := func(write bool) error {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		for p := save; ; p = filepath.Dir(p) {
++			if info, err := os.Lstat(p); err != nil || !info.IsDir() {
++				return errors.New("invalid output root")
++			}
++			if filepath.Dir(p) == p {
++				break
++			}
++		}
++		base, err := os.OpenRoot(save)
++		if err != nil {
++			return err
++		}
++		defer base.Close()
++		category, err := batchDirectory(base, kind, write)
++		if err != nil || category == nil {
++			return err
++		}
++		defer category.Close()
++		for sub, targets := range dirs {
++			dir := category
++			if sub != "" {
++				dir, err = batchDirectory(category, sub, write)
++				if err != nil {
++					return err
++				}
++				if dir == nil {
++					continue // Missing on preflight, no existing targets.
++				}
++			}
++			err = d.batchFiles(ctx, dir, targets, write)
++			if sub != "" {
++				dir.Close()
++			}
++			if err != nil {
 +				return err
 +			}
 +		}
 +		return ctx.Err()
-+	}, nil
++	}
++	if err := run(false); err != nil {
++		return nil, err
++	}
++	return func() error { return run(true) }, nil
++}
++
++// Pin the exact directory at each level. A rename or symlink swap during a
++// slow sidecar download must not redirect the temporary file or the rename.
++func batchDirectory(base *os.Root, name string, create bool) (*os.Root, error) {
++	info, err := base.Lstat(name)
++	if os.IsNotExist(err) {
++		if !create {
++			return nil, nil
++		}
++		if err := base.Mkdir(name, 0o777); err != nil {
++			return nil, err
++		}
++		info, err = base.Lstat(name)
++	}
++	if err != nil || !info.IsDir() {
++		return nil, errors.New("invalid output directory")
++	}
++	dir, err := base.OpenRoot(name)
++	if err != nil {
++		return nil, err
++	}
++	if opened, err := dir.Stat("."); err != nil || !os.SameFile(info, opened) {
++		dir.Close()
++		return nil, errors.New("output directory changed")
++	}
++	return dir, nil
++}
++
++func checkBatchFile(dir *os.Root, name string) error {
++	info, err := dir.Lstat(name)
++	if os.IsNotExist(err) {
++		return nil
++	}
++	if err != nil || !info.Mode().IsRegular() {
++		return errors.New("unexpected output type")
++	}
++	return nil
++}
++
++func (d *Strm) batchFiles(ctx context.Context, dir *os.Root, targets []batchTarget, write bool) error {
++	for _, target := range targets {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		name := target.obj.GetName()
++		if err := checkBatchFile(dir, name); err != nil {
++			return err
++		}
++		if write {
++			if err := d.writeBatchFile(ctx, dir, name, target); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
++func (d *Strm) writeBatchFile(ctx context.Context, base *os.Root, name string, target batchTarget) error {
++	if target.obj.GetID() == "strm" {
++		// Use the exact signed string for both size and content.
++		url := d.getLink(ctx, target.obj.GetPath())
++		if info, err := base.Lstat(name); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(url)) {
++			f, err := base.Open(name)
++			if err != nil {
++				return err
++			}
++			data, err := io.ReadAll(io.LimitReader(f, int64(len(url))+1))
++			f.Close()
++			if err != nil {
++				return err
++			}
++			if string(data) == url {
++				return nil
++			}
++		}
++		return installBatchFile(ctx, base, name, strings.NewReader(url), int64(len(url)), "")
++	}
++	size := target.obj.GetSize()
++	if info, err := base.Lstat(name); err == nil && info.Mode().IsRegular() && info.Size() == size {
++		// No provider download for a sidecar already verified against this listing.
++		f, err := base.Open(name)
++		if err != nil {
++			return err
++		}
++		h := sha1.New()
++		n, err := utils.CopyWithBuffer(h, f)
++		f.Close()
++		if err != nil {
++			return err
++		}
++		if n == size && hex.EncodeToString(h.Sum(nil)) == target.sha {
++			return nil
++		}
++	}
++	link, err := d.Link(ctx, target.obj, model.LinkArgs{})
++	if err != nil {
++		return err
++	}
++	defer link.Close()
++	reader, err := stream.GetRangeReaderFromLink(size, link)
++	if err != nil {
++		return err
++	}
++	rc, err := reader.RangeRead(ctx, http_range.Range{Length: -1})
++	if err != nil {
++		return err
++	}
++	defer rc.Close()
++	return installBatchFile(ctx, base, name, rc, size, target.sha)
++}
++
++// A failed read or interrupted download must never truncate a working file.
++// Rename replaces a directory entry without writing through an existing inode.
++func installBatchFile(ctx context.Context, base *os.Root, name string, src io.Reader, size int64, expected string) error {
++	if size < 0 || size == math.MaxInt64 {
++		return errors.New("invalid output size")
++	}
++	tmp := ".openlist-" + rand.Text()
++	f, err := base.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o666)
++	if err != nil {
++		return err
++	}
++	defer base.Remove(tmp)
++	h := sha1.New()
++	n, err := utils.CopyWithBuffer(io.MultiWriter(f, h), io.LimitReader(src, size+1))
++	closeErr := f.Close()
++	if err != nil {
++		return err
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	if n != size || (expected != "" && hex.EncodeToString(h.Sum(nil)) != expected) {
++		return errors.New("unexpected output size or digest")
++	}
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	if err := checkBatchFile(base, name); err != nil {
++		return err
++	}
++	return base.Rename(tmp, name)
 +}
 diff --git a/drivers/strm/batch_test.go b/drivers/strm/batch_test.go
 new file mode 100644
-index 0000000..f223926
+index 0000000..2491b8b
 --- /dev/null
 +++ b/drivers/strm/batch_test.go
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,193 @@
 +package strm
 +
 +import (
 +	"context"
++	"crypto/sha1"
++	"fmt"
 +	"os"
 +	"path/filepath"
++	"strings"
 +	"testing"
 +
 +	"github.com/OpenListTeam/OpenList/v4/internal/model"
++	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 +)
 +
-+func TestPrepareBatch(t *testing.T) {
++func batchDriver(t *testing.T) *Strm {
++	t.Helper()
 +	d := &Strm{Addition: Addition{Paths: "/unit/shows", SaveLocalMode: SaveLocalUpdateMode,
 +		SaveStrmLocalPath: filepath.ToSlash(t.TempDir()), SiteUrl: "https://example.invalid", PathPrefix: "/d", Version: 5}}
 +	if err := d.Init(t.Context()); err != nil {
 +		t.Fatal(err)
 +	}
 +	d.SaveStrmToLocal = true
++	return d
++}
++
++func TestPrepareBatch(t *testing.T) {
++	d := batchDriver(t)
 +	entries := map[string][]model.Obj{"": {&model.Object{Name: "pilot.mp4"}}}
 +	apply, err := d.PrepareBatch(t.Context(), d.Paths, entries)
 +	if err != nil {
@@ -415,103 +709,146 @@ index 0000000..f223926
 +	if apply() == nil {
 +		t.Fatal("ignored cancellation")
 +	}
-+	d.SaveStrmLocalPath = filepath.ToSlash(target)
-+	apply, err = d.PrepareBatch(t.Context(), d.Paths, entries)
-+	if err != nil || apply() == nil {
-+		t.Fatal("missed write failure")
-+	}
 +	entries[""] = append(entries[""], &model.Object{Name: "pilot.mkv"})
 +	if _, err = d.PrepareBatch(t.Context(), d.Paths, entries); err == nil {
 +		t.Fatal("duplicate output")
 +	}
++	entries[""] = entries[""][:1]
 +	d.SaveLocalMode = SaveLocalSyncMode
-+	if _, err = d.PrepareBatch(t.Context(), d.Paths, nil); err == nil {
++	if _, err = d.PrepareBatch(t.Context(), d.Paths, entries); err == nil {
 +		t.Fatal("pruning allowed")
 +	}
++	d.SaveLocalMode = SaveLocalUpdateMode
++	d.SaveStrmLocalPath = filepath.ToSlash(target)
++	if _, err = d.PrepareBatch(t.Context(), d.Paths, entries); err == nil {
++		t.Fatal("accepted regular file as output root")
++	}
 +}
-diff --git a/drivers/strm/hook.go b/drivers/strm/hook.go
-index 24b31ee..dd0a3cf 100644
---- a/drivers/strm/hook.go
-+++ b/drivers/strm/hook.go
-@@ -96,21 +96,22 @@ func RemoveStrm(dstPath string, d *Strm) {
- 	}
- }
- 
--func generateStrm(ctx context.Context, driver *Strm, obj model.Obj, localPath string) {
-+func generateStrm(ctx context.Context, driver *Strm, obj model.Obj, localPath string) error {
- 	if obj.IsDir() {
- 		if err := createLocalDirectory(localPath); err != nil {
- 			log.Warnf("failed to create local strm directory %s: %v", localPath, err)
-+			return err
- 		}
--		return
-+		return nil
- 	}
- 
- 	if utils.Exists(localPath) && driver.SaveLocalMode == SaveLocalInsertMode {
--		return
-+		return nil
- 	}
- 	link, err := driver.Link(ctx, obj, model.LinkArgs{})
- 	if err != nil {
- 		log.Warnf("failed to generate strm of obj %s: failed to link: %v", localPath, err)
--		return
-+		return err
- 	}
- 	defer link.Close()
- 	size := link.ContentLength
-@@ -120,41 +121,43 @@ func generateStrm(ctx context.Context, driver *Strm, obj model.Obj, localPath st
- 	rrf, err := stream.GetRangeReaderFromLink(size, link)
- 	if err != nil {
- 		log.Warnf("failed to generate strm of obj %s: failed to get range reader: %v", localPath, err)
--		return
-+		return err
- 	}
- 	rc, err := rrf.RangeRead(ctx, http_range.Range{Length: -1})
- 	if err != nil {
- 		log.Warnf("failed to generate strm of obj %s: failed to read range: %v", localPath, err)
--		return
-+		return err
- 	}
- 	defer rc.Close()
- 	same, err := isSameContent(localPath, size, rc)
- 	if err != nil {
- 		log.Warnf("failed to compare content of obj %s: %v", localPath, err)
--		return
-+		return err
- 	}
- 	if same {
--		return
-+		return nil
- 	}
- 	rc, err = rrf.RangeRead(ctx, http_range.Range{Length: -1})
- 	if err != nil {
- 		log.Warnf("failed to generate strm of obj %s: failed to reread range: %v", localPath, err)
--		return
-+		return err
- 	}
- 	defer rc.Close()
- 	if err := createLocalDirectory(filepath.Dir(localPath)); err != nil {
- 		log.Warnf("failed to generate strm of obj %s: failed to create parent directory: %v", localPath, err)
--		return
-+		return err
- 	}
- 	file, err := os.Create(localPath)
- 	if err != nil {
- 		log.Warnf("failed to generate strm of obj %s: failed to create local file: %v", localPath, err)
--		return
-+		return err
- 	}
--	defer file.Close()
- 	if _, err := utils.CopyWithBuffer(file, rc); err != nil {
- 		log.Warnf("failed to generate strm of obj %s: copy failed: %v", localPath, err)
-+		_ = file.Close()
-+		return err
- 	}
-+	return file.Close()
- }
- 
- func createLocalDirectory(path string) error {
++
++func TestBatchRejectBeforeWriting(t *testing.T) {
++	d := batchDriver(t)
++	for _, name := range []string{"../outside.mp4", "bad\\name.mp4", strings.Repeat("x", 251) + ".mp4", "nohash.srt"} {
++		entries := map[string][]model.Obj{"": {&model.Object{Name: "ok.mp4"}, &model.Object{Name: name}}}
++		if _, err := d.PrepareBatch(t.Context(), d.Paths, entries); err == nil {
++			t.Fatalf("accepted %q", name)
++		}
++	}
++	root := filepath.Join(d.SaveStrmLocalPath, "shows")
++	if _, err := os.Stat(root); !os.IsNotExist(err) {
++		t.Fatal("preflight created the output directory")
++	}
++}
++
++func TestBatchRejectLinks(t *testing.T) {
++	d := batchDriver(t)
++	base := filepath.Join(d.SaveStrmLocalPath, "shows")
++	if err := os.Mkdir(base, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	entries := map[string][]model.Obj{"": {&model.Object{Name: "a", IsFolder: true}}, "a": {&model.Object{Name: "one.mp4"}}}
++	apply, err := d.PrepareBatch(t.Context(), d.Paths, entries)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(t.TempDir(), filepath.Join(base, "a")); err != nil {
++		t.Skip(err)
++	}
++	if apply() == nil {
++		t.Fatal("followed redirected directory at apply")
++	}
++	if _, err := d.PrepareBatch(t.Context(), d.Paths, entries); err == nil {
++		t.Fatal("followed redirected directory at preflight")
++	}
++	if err := os.Symlink(filepath.Join(base, "other"), filepath.Join(base, "test.strm")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := d.PrepareBatch(t.Context(), d.Paths, map[string][]model.Obj{"": {&model.Object{Name: "test.mp4"}}}); err == nil {
++		t.Fatal("accepted symlink as an output file")
++	}
++}
++
++func TestBatchSidecar(t *testing.T) {
++	d := batchDriver(t)
++	dir := filepath.Join(d.SaveStrmLocalPath, "shows", "movie")
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "test.srt"), []byte("abc"), 0o640); err != nil {
++		t.Fatal(err)
++	}
++	hash := fmt.Sprintf("%X", sha1.Sum([]byte("abc")))
++	entries := map[string][]model.Obj{
++		"":      {&model.Object{Name: "movie", IsFolder: true}},
++		"movie": {&model.Object{Name: "test.srt", Size: 3, HashInfo: utils.NewHashInfo(utils.SHA1, hash)}, &model.Object{Name: "test.mp4"}},
++	}
++	apply, err := d.PrepareBatch(t.Context(), d.Paths, entries)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := apply(); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := os.ReadFile(filepath.Join(dir, "test.strm")); err != nil || string(got) != "https://example.invalid/d/unit/shows/movie/test.mp4" {
++		t.Fatalf("wrong source %q: %v", got, err)
++	}
++}
++
++func TestInstallBatchFile(t *testing.T) {
++	base, err := os.OpenRoot(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer base.Close()
++	if err := base.WriteFile("entry", []byte("old"), 0o640); err != nil {
++		t.Fatal(err)
++	}
++	expected := fmt.Sprintf("%x", sha1.Sum([]byte("new")))
++	check := func(want string) {
++		t.Helper()
++		if data, err := base.ReadFile("entry"); err != nil || string(data) != want {
++			t.Fatalf("got %q: %v", data, err)
++		}
++		if files, err := os.ReadDir(base.Name()); err != nil || len(files) != 1 {
++			t.Fatalf("leaked temporary output: %v", err)
++		}
++	}
++	for _, input := range []string{"no", "wrong length", "bad"} {
++		if err := installBatchFile(t.Context(), base, "entry", strings.NewReader(input), 3, expected); err == nil {
++			t.Fatalf("accepted %q", input)
++		}
++		check("old")
++	}
++	ctx, cancel := context.WithCancel(t.Context())
++	cancel()
++	if err := installBatchFile(ctx, base, "entry", strings.NewReader("new"), 3, expected); err == nil {
++		t.Fatal("ignored cancellation")
++	}
++	check("old")
++	if err := installBatchFile(t.Context(), base, "entry", strings.NewReader("new"), 3, expected); err != nil {
++		t.Fatal(err)
++	}
++	check("new")
++}
++
++func TestBatchNeverWritesThroughHardlinks(t *testing.T) {
++	base, err := os.OpenRoot(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer base.Close()
++	if err := base.WriteFile("old", []byte("keep"), 0o640); err != nil {
++		t.Fatal(err)
++	}
++	if err := base.Link("old", "movie.strm"); err != nil {
++		t.Skip(err)
++	}
++	if err := installBatchFile(t.Context(), base, "movie.strm", strings.NewReader("new"), 3, ""); err != nil {
++		t.Fatal(err)
++	}
++	if data, err := base.ReadFile("old"); err != nil || string(data) != "keep" {
++		t.Fatal("replaced the other hard link")
++	}
++}
 diff --git a/server/handles/batch.go b/server/handles/batch.go
 new file mode 100644
 index 0000000..b0fdc42

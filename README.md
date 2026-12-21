@@ -22,6 +22,8 @@ Two fresh passes compare parent and file identities, names, sizes and SHA1 value
 
 ## Corresponding source and license
 
+Use 4.2.10-r2 or newer for refresh. Starting with r2, a new local file is installed by rename only after checking its length and, for downloaded sidecars, its SHA1. Existing destinations are screened for links and collisions. The operation is atomic per file. An interruption can leave completed files from this run in place.
+
 OpenList Enhanced modifies OpenList under the GNU Affero General Public License v3. See [LICENSE](LICENSE), the [patch](patches/0001-batch-scan.patch), [pinned upstream inputs](upstream.env) and [build script](scripts/check.sh). Original notices remain in the upstream source tree. Each release provides the upstream server, frontend source and distribution, this project's sources and build instructions. The base image and third-party dependencies retain their respective licenses.
 
 Build in a fresh Linux amd64 checkout with Go 1.27.3, musl-tools, Git, curl, jq and Docker. Run `bash scripts/check.sh`. To reuse the published upstream inputs, place their archives in `dist/` first. The script applies the patch, runs scoped Go tests, builds the server with the pinned UI and smoke-tests a disposable image with no network access. Release tags follow `v<upstream>-r<revision>`. The server API retains its upstream version.
