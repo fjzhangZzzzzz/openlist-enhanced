@@ -1,0 +1,89 @@
+name: Verify and publish
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*-r*']
+permissions:
+  contents: read
+concurrency:
+  group: openlist-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/fjzhangzzzzzz/openlist-enhanced
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: '1.27.3'
+          cache: false
+      - name: Verify release identity
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          . ./upstream.env
+          git merge-base --is-ancestor HEAD origin/main
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-r[1-9][0-9]*$ ]]
+          [[ "${GITHUB_REF_NAME%-r*}" = "$VERSION" ]]
+          echo "RELEASE=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - name: Build and test
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          bash scripts/check.sh
+      - name: Publish the tested single-platform manifest
+        if: startsWith(github.ref, 'refs/tags/')
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . ./upstream.env
+          rev=$(git rev-parse HEAD)
+          cp LICENSE dist/
+          git archive --format=tar.gz --prefix="openlist-enhanced-$RELEASE/" -o "dist/openlist-enhanced-$RELEASE.tar.gz" HEAD
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          for tag in "$RELEASE" "sha-$rev"; do
+            if docker buildx imagetools inspect "$IMAGE:$tag" >work/existing 2>&1; then exit 1; fi
+            grep -Eiq 'not found|manifest unknown|name unknown|404' work/existing || { cat work/existing; exit 1; }
+          done
+          for tag in "$RELEASE" "sha-$rev"; do
+            docker tag "$(cat work/image.id)" "$IMAGE:$tag"
+            docker push --platform linux/amd64 "$IMAGE:$tag"
+            docker buildx imagetools inspect --raw "$IMAGE:$tag" >"work/$tag.json"
+          done
+          cmp "work/$RELEASE.json" "work/sha-$rev.json"
+          config=$(cat work/image.id)
+          test "$(jq -er .config.digest "work/$RELEASE.json")" = "$config"
+          digest=sha256:$(sha256sum "work/$RELEASE.json" | cut -d' ' -f1)
+          docker buildx imagetools inspect "$IMAGE@$digest" >/dev/null
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          jq -n --arg version "$RELEASE" --arg revision "$rev" --arg image "$IMAGE" \
+            --arg digest "$digest" --arg upstream "$UPSTREAM" --arg base "$BASE" --arg config "$config" \
+            '{version:$version,revision:$revision,image:$image,digest:$digest,config:$config,upstream:$upstream,base:$base}' >dist/release.json
+          (cd dist && sha256sum LICENSE *.tar.gz *.json > SHA256SUMS)
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+      - name: Publish corresponding sources and immutable references
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "OpenList Enhanced $RELEASE" \
+            --notes "linux/amd64 · $IMAGE:$RELEASE@$(jq -r .digest dist/release.json). See README for usage, sources and limitations."
