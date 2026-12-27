@@ -1,9 +1,9 @@
 diff --git a/drivers/115_open/batch.go b/drivers/115_open/batch.go
 new file mode 100644
-index 0000000..70fb128
+index 0000000..8186782
 --- /dev/null
 +++ b/drivers/115_open/batch.go
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,346 @@
 +package _115_open
 +
 +import (
@@ -18,6 +18,7 @@ index 0000000..70fb128
 +
 +	sdk "github.com/OpenListTeam/115-sdk-go"
 +	"github.com/OpenListTeam/OpenList/v4/internal/model"
++	"golang.org/x/time/rate"
 +)
 +
 +// BatchList is a file enumeration for shallow trees. Never use negative
@@ -103,7 +104,7 @@ index 0000000..70fb128
 +
 +type Batch map[string][]model.Obj
 +
-+func (read batchRead) snapshot(ctx context.Context, rootID, sub string) (Batch, error) {
++func (read batchRead) snapshot(ctx context.Context, rootID, sub string, units bool) (Batch, error) {
 +	cid := rootID
 +	for _, segment := range strings.Split(strings.Trim(sub, "/"), "/") {
 +		if segment == "" {
@@ -131,6 +132,9 @@ index 0000000..70fb128
 +	files, err := read.list(ctx, cid, true, "")
 +	if err != nil {
 +		return nil, err
++	}
++	if units {
++		return read.expand(ctx, cid, dirs, files)
 +	}
 +	parents := map[string]string{cid: ""}
 +	direct := map[string]*Obj{}
@@ -178,14 +182,18 @@ index 0000000..70fb128
 +}
 +
 +func (read batchRead) stable(ctx context.Context, rootID, sub string) (Batch, error) {
++	return read.compare(ctx, rootID, sub, false)
++}
++
++func (read batchRead) compare(ctx context.Context, rootID, sub string, units bool) (Batch, error) {
 +	if sub == "/" || path.Clean(sub) != sub {
 +		return nil, ErrBatchLayout
 +	}
-+	a, err := read.snapshot(ctx, rootID, sub)
++	a, err := read.snapshot(ctx, rootID, sub, units)
 +	if err != nil {
 +		return nil, err
 +	}
-+	b, err := read.snapshot(ctx, rootID, sub)
++	b, err := read.snapshot(ctx, rootID, sub, units)
 +	if err != nil {
 +		if errors.Is(err, ErrBatchLayout) {
 +			return nil, errBatchPage
@@ -196,7 +204,7 @@ index 0000000..70fb128
 +		return nil, errBatchPage
 +	}
 +	for p, entries := range a {
-+		if len(entries) != len(b[p]) {
++		if _, exists := b[p]; !exists || len(entries) != len(b[p]) {
 +			return nil, errBatchPage
 +		}
 +		for i, x := range entries {
@@ -211,12 +219,143 @@ index 0000000..70fb128
 +func (d *Open115) BatchList(ctx context.Context, sub string) (Batch, error) {
 +	return batchRead(d.readBatch).stable(ctx, d.GetRootId(), sub)
 +}
++
++// BatchUnits is intentionally separate from the original shallow API.
++func (d *Open115) BatchUnits(ctx context.Context, sub string) (Batch, error) {
++	pace := rate.NewLimiter(1, 1)
++	read := batchRead(func(ctx context.Context, id string, deep bool, offset int64) (*sdk.GetFilesResp, error) {
++		if err := pace.Wait(ctx); err != nil {
++			return nil, err
++		}
++		return d.readBatch(ctx, id, deep, offset)
++	})
++	return read.compare(ctx, d.GetRootId(), sub, true)
++}
++
++// expand only walks exceptional branches. A path supplied by the provider
++// is a hint: establish every edge by listing from a known direct child.
++func (read batchRead) expand(ctx context.Context, root string, top, files []*Obj) (Batch, error) {
++	if len(top) == 0 {
++		return nil, ErrBatchLayout
++	}
++	remaining := 24
++	limited := batchRead(func(ctx context.Context, id string, deep bool, offset int64) (*sdk.GetFilesResp, error) {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		if remaining == 0 {
++			return nil, ErrBatchLayout
++		}
++		remaining--
++		return read(ctx, id, deep, offset)
++	})
++	byID := map[string]*Obj{}
++	children := map[string][]*Obj{}
++	for _, f := range files {
++		byID[f.Fid] = f
++		children[f.Pid] = append(children[f.Pid], f)
++	}
++	dirs := map[string]string{root: ""}
++	pages := Batch{}
++	// A separately listed directory must agree exactly with the recursive
++	// file stream. This also catches extra files, ID reuse and moving files.
++	var visit func(string, []*Obj, int) error
++	visit = func(id string, entries []*Obj, depth int) error {
++		if depth > 32 {
++			return ErrBatchLayout
++		}
++		dir := dirs[id]
++		rows := make([]model.Obj, 0, len(entries))
++		count := 0
++		for _, e := range entries {
++			if e.IsDir() {
++				if _, seen := dirs[e.Fid]; seen || byID[e.Fid] != nil {
++					return errBatchPage
++				}
++				dirs[e.Fid] = path.Join(dir, e.Fn)
++			} else {
++				if !sameEntry(byID[e.Fid], e) {
++					return errBatchPage
++				}
++				count++
++			}
++			rows = append(rows, e)
++		}
++		if count != len(children[id]) {
++			return errBatchPage
++		}
++		pages[dir] = rows
++		for _, e := range entries {
++			if e.IsDir() && (depth > 0 || len(children[e.Fid]) == 0) {
++				next, err := limited.list(ctx, e.Fid, false, "")
++				if err != nil {
++					return err
++				}
++				if err := visit(e.Fid, next, depth+1); err != nil {
++					return err
++				}
++			}
++		}
++		return nil
++	}
++	if err := visit(root, top, 0); err != nil {
++		return nil, err
++	}
++	for _, f := range files {
++		if _, known := dirs[f.Pid]; known {
++			continue
++		}
++		// A direct child with files can also contain a deeper subtree.
++		// Resolve its identity without probing every sibling.
++		hint, err := limited(ctx, f.Pid, false, 0)
++		if err != nil {
++			return nil, err
++		}
++		if hint == nil || !hint.State || hint.Code != 0 || strconv.FormatInt(hint.Cid, 10) != f.Pid {
++			return nil, errBatchPage
++		}
++		child := ""
++		for i, node := range hint.Path {
++			if node.Cid.String() == root && i+1 < len(hint.Path) {
++				child = hint.Path[i+1].Cid.String()
++				break
++			}
++		}
++		dir, known := dirs[child]
++		if !known || dir == "" || strings.Contains(dir, "/") {
++			return nil, errBatchPage
++		}
++		if _, visited := pages[dir]; visited {
++			return nil, errBatchPage
++		}
++		entries, err := limited.list(ctx, child, false, "")
++		if err != nil {
++			return nil, err
++		}
++		if err := visit(child, entries, 1); err != nil {
++			return nil, err
++		}
++		if _, found := dirs[f.Pid]; !found {
++			return nil, errBatchPage
++		}
++	}
++	for id, dir := range dirs {
++		if _, listed := pages[dir]; !listed {
++			for _, f := range children[id] {
++				pages[dir] = append(pages[dir], f)
++			}
++		}
++		rows := pages[dir]
++		sort.Slice(rows, func(i, j int) bool { return rows[i].GetID() < rows[j].GetID() })
++	}
++	return pages, nil
++}
 diff --git a/drivers/115_open/batch_test.go b/drivers/115_open/batch_test.go
 new file mode 100644
-index 0000000..bfaf94b
+index 0000000..3ecb910
 --- /dev/null
 +++ b/drivers/115_open/batch_test.go
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,291 @@
 +package _115_open
 +
 +import (
@@ -234,6 +373,141 @@ index 0000000..bfaf94b
 +)
 +
 +type testRow = sdk.GetFilesResp_File
++
++func TestBatchLargeUnits(t *testing.T) {
++	const n = 735
++	var dirs, files []testRow
++	for i := range n {
++		id := strconv.Itoa(i + 2)
++		dirs = append(dirs, testRow{Fid: id, Pid: "1", Fn: "folder" + id, Fc: "0"})
++		if i != 0 {
++			files = append(files, testRow{Fid: strconv.Itoa(i + 1000), Pid: id, Fn: "a.mp4", Fc: "1", FS: 1, Sha1: strings.Repeat("1", 40)})
++		}
++	}
++	calls := 0
++	read := batchRead(func(ctx context.Context, id string, deep bool, offset int64) (*sdk.GetFilesResp, error) {
++		calls++
++		if id == "0" {
++			return mockTree(nil)(ctx, id, deep, offset)
++		}
++		cid, _ := strconv.ParseInt(id, 10, 64)
++		r := &sdk.GetFilesResp{Cid: cid, Offset: offset}
++		r.State = true
++		rows := dirs
++		if deep {
++			rows = files
++		}
++		if id == "2" {
++			rows = []testRow{}
++		} else if id != "1" {
++			t.Fatal("unnecessary request")
++		}
++		r.Count = int64(len(rows))
++		r.Data = rows[offset:min(offset+200, r.Count)]
++		return r, nil
++	})
++	pages, err := read.compare(t.Context(), "0", "/shows", true)
++	if err != nil || calls != 20 || len(pages) != n+1 || len(pages["folder2"]) != 0 || len(pages["folder736"]) != 1 {
++		t.Fatalf("requests=%d pages=%d err=%v", calls, len(pages), err)
++	}
++	if _, err = read.stable(t.Context(), "0", "/shows"); !errors.Is(err, ErrBatchLayout) {
++		t.Fatal("legacy accepted empty directory")
++	}
++}
++
++func TestBatchNestedUnits(t *testing.T) {
++	for _, mode := range []string{"nested", "mixed", "foreign", "changed", "renamed", "extra", "missing", "rate", "budget"} {
++		t.Run(mode, func(t *testing.T) {
++			round := 0
++			base := mockTree(nil)
++			f := testRow{Fid: "6", Pid: "7", Fn: "a.srt", Fc: "1", FS: 12, Sha1: strings.Repeat("b", 40)}
++			a := testRow{Fid: "4", Pid: "2", Fn: "ep.mkv", Fc: "1", FS: 12, Sha1: strings.Repeat("a", 40)}
++			read := batchRead(func(ctx context.Context, id string, deep bool, off int64) (*sdk.GetFilesResp, error) {
++				if id == "0" {
++					round++
++				}
++				if round == 2 && mode == "changed" {
++					f.Sha1 = strings.Repeat("f", 40)
++				}
++				var r *sdk.GetFilesResp
++				if mode == "budget" && len(id) == 3 {
++					cid, _ := strconv.ParseInt(id, 10, 64)
++					r = &sdk.GetFilesResp{Cid: cid}
++					r.Data = []testRow{}
++					r.State = true
++					return r, nil
++				}
++				switch id {
++				case "2":
++					r = &sdk.GetFilesResp{Cid: 2}
++					r.Data = []testRow{{Fid: "7", Pid: "2", Fn: "sub", Fc: "0"}}
++					if mode != "nested" {
++						r.Data = append(r.Data, a)
++					}
++					if round == 2 && mode == "renamed" {
++						r.Data[0].Fn = "different"
++					}
++				case "7":
++					if mode == "rate" {
++						return nil, errBatchRead
++					}
++					r = &sdk.GetFilesResp{Cid: 7}
++					if err := json.Unmarshal([]byte(`{"path":[{"cid":1},{"cid":2},{"cid":7}]}`), r); err != nil {
++						t.Fatal(err)
++					}
++					if mode == "foreign" {
++						r.Path[0].Cid = "999"
++					}
++					r.Data = []testRow{f}
++					if mode == "missing" {
++						r.Data = []testRow{}
++					}
++					if mode == "extra" {
++						extra := f
++						extra.Fid = "8"
++						extra.Fn = "extra.srt"
++						r.Data = append(r.Data, extra)
++					}
++				default:
++					var err error
++					r, err = base(ctx, id, deep, off)
++					if err != nil {
++						return nil, err
++					}
++					if id == "1" && deep {
++						if mode == "nested" {
++							r.Data = r.Data[1:]
++						}
++						r.Data = append(r.Data, f)
++					}
++					if id == "1" && !deep && mode == "budget" {
++						for i := range 25 {
++							id := strconv.Itoa(i + 100)
++							r.Data = append(r.Data, testRow{Fid: id, Pid: "1", Fn: id, Fc: "0"})
++						}
++					}
++				}
++				r.Count = int64(len(r.Data))
++				r.State = true
++				return r, nil
++			})
++			pages, err := read.compare(t.Context(), "0", "/shows", true)
++			if mode == "mixed" || mode == "nested" {
++				if err != nil || len(pages) != 4 || len(pages["A/sub"]) != 1 || pages["A/sub"][0].GetName() != "a.srt" {
++					t.Fatal(err)
++				}
++			} else if err == nil || pages != nil {
++				t.Fatal("accepted incomplete tree")
++			}
++			if mode == "rate" && !errors.Is(err, errBatchRead) {
++				t.Fatal("suppressed upstream failure")
++			}
++			if mode == "budget" && !errors.Is(err, ErrBatchLayout) {
++				t.Fatal("unbounded supplement")
++			}
++		})
++	}
++}
 +
 +type batchTransport func(*http.Request) (*http.Response, error)
 +
@@ -375,10 +649,10 @@ index 0000000..bfaf94b
 +}
 diff --git a/drivers/strm/batch.go b/drivers/strm/batch.go
 new file mode 100644
-index 0000000..d48a9c7
+index 0000000..8a635ac
 --- /dev/null
 +++ b/drivers/strm/batch.go
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,332 @@
 +package strm
 +
 +import (
@@ -412,28 +686,68 @@ index 0000000..d48a9c7
 +// PrepareBatch uses the same conversion and signing as normal refresh, without
 +// pruning. Validate all names and existing destinations before the first write.
 +func (d *Strm) PrepareBatch(ctx context.Context, root string, pages map[string][]model.Obj) (func() error, error) {
++	return d.prepare(ctx, root, pages, nil)
++}
++
++// PrepareUnits limits output to the named top-level trees. An empty string
++// refers only to files at the root. An empty selection is never a full scan.
++func (d *Strm) PrepareUnits(ctx context.Context, root string, pages map[string][]model.Obj, units []string) (func() error, error) {
++	if len(units) == 0 || len(units) > MaxBatchUnits {
++		return nil, errors.New("invalid unit count")
++	}
++	selected := make(map[string]bool)
++	for _, unit := range units {
++		if _, ok := pages[unit]; !ok || selected[unit] || (unit != "" && !batchSegment(unit)) {
++			return nil, errors.New("invalid unit")
++		}
++		selected[unit] = true
++	}
++	return d.prepare(ctx, root, pages, selected)
++}
++
++const MaxBatchUnits = 100
++
++func (d *Strm) prepare(ctx context.Context, root string, pages map[string][]model.Obj, selected map[string]bool) (func() error, error) {
 +	save := filepath.FromSlash(d.SaveStrmLocalPath)
 +	kind := path.Base(root)
 +	if d.Paths != root || !d.SaveStrmToLocal || !filepath.IsAbs(save) || filepath.Clean(save) != save ||
 +		d.SaveLocalMode != SaveLocalUpdateMode || !batchSegment(kind) || len(pages[""]) == 0 {
 +		return nil, errors.New("a single update-mode storage is required")
 +	}
-+	dirs := map[string][]batchTarget{"": nil}
-+	for _, entry := range pages[""] {
-+		if entry.IsDir() {
-+			dirs[entry.GetName()] = nil
++	expected := map[string]bool{"": true}
++	for sub, entries := range pages {
++		if sub != "" && (path.Clean(sub) != sub || path.IsAbs(sub) || strings.Count(sub, "/") >= 32) {
++			return nil, errors.New("invalid directory path")
++		}
++		for _, entry := range entries {
++			if entry.IsDir() {
++				if !batchSegment(entry.GetName()) || (selected == nil && sub != "") {
++					return nil, errors.New("invalid directory entry")
++				}
++				child := path.Join(sub, entry.GetName())
++				if expected[child] {
++					return nil, errors.New("duplicate directory")
++				}
++				expected[child] = true
++			}
 +		}
 +	}
-+	if len(pages) != len(dirs) {
++	if len(pages) != len(expected) {
 +		return nil, errors.New("incomplete batch")
 +	}
++	dirs := map[string][]batchTarget{}
 +	for sub, items := range pages {
-+		if _, ok := dirs[sub]; !ok || (sub != "" && !batchSegment(sub)) {
++		if !expected[sub] {
 +			return nil, errors.New("invalid batch directory")
 +		}
++		unit, _, _ := strings.Cut(sub, "/")
++		if selected != nil && !selected[unit] {
++			continue
++		}
++		dirs[sub] = nil
 +		hashes := make(map[string]string)
 +		for _, obj := range items {
-+			if !batchSegment(obj.GetName()) || (sub != "" && obj.IsDir()) {
++			if !batchSegment(obj.GetName()) {
 +				return nil, errors.New("invalid batch entry")
 +			}
 +			hashes[obj.GetName()] = obj.GetHash().GetHash(utils.SHA1)
@@ -484,7 +798,7 @@ index 0000000..d48a9c7
 +		for sub, targets := range dirs {
 +			dir := category
 +			if sub != "" {
-+				dir, err = batchDirectory(category, sub, write)
++				dir, err = batchSubtree(category, sub, write)
 +				if err != nil {
 +					return err
 +				}
@@ -506,6 +820,27 @@ index 0000000..d48a9c7
 +		return nil, err
 +	}
 +	return func() error { return run(true) }, nil
++}
++
++func batchSubtree(category *os.Root, sub string, create bool) (*os.Root, error) {
++	parent := category
++	for _, name := range strings.Split(sub, "/") {
++		if !batchSegment(name) {
++			if parent != category {
++				parent.Close()
++			}
++			return nil, errors.New("invalid subtree segment")
++		}
++		dir, err := batchDirectory(parent, name, create)
++		if parent != category {
++			parent.Close()
++		}
++		if err != nil || dir == nil {
++			return nil, err
++		}
++		parent = dir
++	}
++	return parent, nil
 +}
 +
 +// Pin the exact directory at each level. A rename or symlink swap during a
@@ -652,10 +987,10 @@ index 0000000..d48a9c7
 +}
 diff --git a/drivers/strm/batch_test.go b/drivers/strm/batch_test.go
 new file mode 100644
-index 0000000..2491b8b
+index 0000000..156f205
 --- /dev/null
 +++ b/drivers/strm/batch_test.go
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,244 @@
 +package strm
 +
 +import (
@@ -736,6 +1071,57 @@ index 0000000..2491b8b
 +	root := filepath.Join(d.SaveStrmLocalPath, "shows")
 +	if _, err := os.Stat(root); !os.IsNotExist(err) {
 +		t.Fatal("preflight created the output directory")
++	}
++}
++
++func TestBatchUnits(t *testing.T) {
++	d := batchDriver(t)
++	pages := map[string][]model.Obj{
++		"":        {&model.Object{Name: "root.mp4"}, &model.Object{Name: "A", IsFolder: true}, &model.Object{Name: "B", IsFolder: true}},
++		"A":       {&model.Object{Name: "extra", IsFolder: true}},
++		"A/extra": {&model.Object{Name: "a.mp4"}},
++		"B":       {&model.Object{Name: "b.mp4"}},
++	}
++	for _, units := range [][]string{nil, {}, {"A", "A"}, {"A/extra"}, {"unknown"}, {".."}, make([]string, MaxBatchUnits+1)} {
++		if _, err := d.PrepareUnits(t.Context(), d.Paths, pages, units); err == nil {
++			t.Fatal("accepted invalid selection")
++		}
++	}
++	base := filepath.Join(d.SaveStrmLocalPath, "shows")
++	apply, err := d.PrepareUnits(t.Context(), d.Paths, pages, []string{"A"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err = os.Stat(base); !os.IsNotExist(err) {
++		t.Fatal("preflight wrote output")
++	}
++	if err = apply(); err != nil {
++		t.Fatal(err)
++	}
++	if b, err := os.ReadFile(filepath.Join(base, "A", "extra", "a.strm")); err != nil || string(b) != "https://example.invalid/d/unit/shows/A/extra/a.mp4" {
++		t.Fatalf("bad nested output: %v", err)
++	}
++	for _, name := range []string{"root.strm", "B"} {
++		if _, err = os.Stat(filepath.Join(base, name)); !os.IsNotExist(err) {
++			t.Fatal("unselected output")
++		}
++	}
++	apply, err = d.PrepareUnits(t.Context(), d.Paths, pages, []string{""})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = apply(); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = os.Stat(filepath.Join(base, "root.strm")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = os.Stat(filepath.Join(base, "B")); !os.IsNotExist(err) {
++		t.Fatal("unselected output")
++	}
++	delete(pages, "A/extra")
++	if _, err = d.PrepareUnits(t.Context(), d.Paths, pages, []string{"A"}); err == nil {
++		t.Fatal("incomplete subtree")
 +	}
 +}
 +
@@ -851,14 +1237,17 @@ index 0000000..2491b8b
 +}
 diff --git a/server/handles/batch.go b/server/handles/batch.go
 new file mode 100644
-index 0000000..b0fdc42
+index 0000000..22b90bd
 --- /dev/null
 +++ b/server/handles/batch.go
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,178 @@
 +package handles
 +
 +import (
 +	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
 +	"errors"
 +	"maps"
 +	"path"
@@ -875,8 +1264,10 @@ index 0000000..b0fdc42
 +)
 +
 +type BatchScanReq struct {
-+	Path    string `json:"path" binding:"required"`
-+	Refresh bool   `json:"refresh"`
++	Path     string    `json:"path" binding:"required"`
++	Refresh  bool      `json:"refresh"`
++	Units    []*string `json:"units"`
++	Revision string    `json:"revision"`
 +}
 +type batchEntry struct {
 +	Name     string                     `json:"name"`
@@ -892,11 +1283,52 @@ index 0000000..b0fdc42
 +
 +// BatchScan runs synchronously. Only 501 is safe to retry with normal listing.
 +func BatchScan(c *gin.Context) {
++	scanBatch(c, false)
++}
++
++// Use a distinct route: older releases ignore unknown request fields and
++// could otherwise interpret a subset refresh as a full refresh.
++func BatchScanUnits(c *gin.Context) {
++	scanBatch(c, true)
++}
++
++func batchRevision(root string, pages open115.Batch) string {
++	h := sha256.New()
++	enc := json.NewEncoder(h)
++	_ = enc.Encode(root)
++	for _, dir := range slices.Sorted(maps.Keys(pages)) {
++		_ = enc.Encode(dir)
++		for _, obj := range pages[dir] {
++			o := obj.(*open115.Obj)
++			_ = enc.Encode([]any{o.Fid, o.Pid, o.Fn, o.Fc, o.FS, o.Sha1})
++		}
++	}
++	return hex.EncodeToString(h.Sum(nil))
++}
++
++func scanBatch(c *gin.Context, units bool) {
 +	var req BatchScanReq
 +	if c.ShouldBindJSON(&req) != nil || !path.IsAbs(req.Path) || path.Clean(req.Path) != req.Path ||
 +		utils.FixAndCleanPath(req.Path) != req.Path || strings.ContainsAny(req.Path, "\\\x00") ||
 +		req.Path == "/" || strings.Count(req.Path, "/") > 8 {
 +		common.ErrorStrResp(c, "invalid path", 400)
++		return
++	}
++	var selection []string
++	if units && req.Refresh {
++		if len(req.Units) == 0 || len(req.Units) > strm.MaxBatchUnits || len(req.Revision) != sha256.Size*2 {
++			common.ErrorStrResp(c, "expected revision and units", 400)
++			return
++		}
++		for _, name := range req.Units {
++			if name == nil {
++				common.ErrorStrResp(c, "invalid unit", 400)
++				return
++			}
++			selection = append(selection, *name)
++		}
++	} else if req.Units != nil || req.Revision != "" {
++		common.ErrorStrResp(c, "unexpected unit selection", 400)
 +		return
 +	}
 +	ctx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
@@ -928,7 +1360,11 @@ index 0000000..b0fdc42
 +		common.ErrorStrResp(c, "unsupported STRM storage", 501)
 +		return
 +	}
-+	pages, err := src.BatchList(ctx, sub)
++	list := src.BatchList
++	if units {
++		list = src.BatchUnits
++	}
++	pages, err := list(ctx, sub)
 +	if errors.Is(err, open115.ErrBatchLayout) {
 +		common.ErrorStrResp(c, "unsupported batch layout", 501)
 +		return
@@ -937,7 +1373,21 @@ index 0000000..b0fdc42
 +		common.ErrorStrResp(c, "batch listing failed", 502)
 +		return
 +	}
-+	apply, err := dst.PrepareBatch(ctx, req.Path, pages)
++	var apply func() error
++	result := gin.H{}
++	if units {
++		revision := batchRevision(req.Path, pages)
++		result["revision"] = revision
++		if req.Refresh {
++			if req.Revision != revision {
++				common.ErrorStrResp(c, "listing changed", 409)
++				return
++			}
++			apply, err = dst.PrepareUnits(ctx, req.Path, pages, selection)
++		}
++	} else {
++		apply, err = dst.PrepareBatch(ctx, req.Path, pages)
++	}
 +	if err != nil {
 +		common.ErrorStrResp(c, "invalid STRM output", 400)
 +		return
@@ -952,6 +1402,9 @@ index 0000000..b0fdc42
 +			common.ErrorStrResp(c, "batch refresh interrupted", 500)
 +			return
 +		}
++		if units {
++			result["refreshed"] = selection
++		}
 +	}
 +	content := make([]batchPage, 0, len(pages))
 +	for _, dir := range slices.Sorted(maps.Keys(pages)) {
@@ -962,14 +1415,16 @@ index 0000000..b0fdc42
 +		op.ScannedCount.Add(uint64(len(entries)))
 +		content = append(content, batchPage{path.Join(req.Path, dir), entries, len(entries)})
 +	}
-+	common.SuccessResp(c, gin.H{"content": content, "total": len(content), "obj_count": op.ScannedCount.Load(), "is_done": true})
++	result["content"], result["total"] = content, len(content)
++	result["obj_count"], result["is_done"] = op.ScannedCount.Load(), true
++	common.SuccessResp(c, result)
 +}
 diff --git a/server/handles/batch_test.go b/server/handles/batch_test.go
 new file mode 100644
-index 0000000..9cc1775
+index 0000000..eab1b13
 --- /dev/null
 +++ b/server/handles/batch_test.go
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,65 @@
 +package handles
 +
 +import (
@@ -979,6 +1434,7 @@ index 0000000..9cc1775
 +	"strings"
 +	"testing"
 +
++	open115 "github.com/OpenListTeam/OpenList/v4/drivers/115_open"
 +	"github.com/OpenListTeam/OpenList/v4/internal/op"
 +	"github.com/gin-gonic/gin"
 +)
@@ -997,6 +1453,7 @@ index 0000000..9cc1775
 +	}
 +	check(`{"path":"/r/../s"}`, 400)
 +	check(`{"path":"/unknown"}`, 501)
++	check(`{"path":"/unknown","refresh":true,"units":["A"]}`, 400)
 +	_, cancel := context.WithCancel(t.Context())
 +	defer cancel()
 +	if !op.ManualScanCancel.CompareAndSwap(nil, &cancel) {
@@ -1005,15 +1462,44 @@ index 0000000..9cc1775
 +	defer op.ManualScanCancel.CompareAndSwap(&cancel, nil)
 +	check(`{"path":"/unknown"}`, 409)
 +}
++
++func TestBatchUnitGuards(t *testing.T) {
++	for _, body := range []string{
++		`{"path":"/r","refresh":true}`,
++		`{"path":"/r","refresh":true,"units":["A"]}`,
++		`{"path":"/r","units":[]}`,
++		`{"path":"/r","refresh":true,"units":[null],"revision":"` + strings.Repeat("0", 64) + `"}`,
++	} {
++		w := httptest.NewRecorder()
++		c, _ := gin.CreateTestContext(w)
++		c.Request = httptest.NewRequest("POST", "/api/admin/scan/batch/units", strings.NewReader(body))
++		BatchScanUnits(c)
++		var result struct{ Code int }
++		if json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Code != 400 {
++			t.Fatal(w.Body.String())
++		}
++	}
++	f := &open115.Obj{Fid: "2", Pid: "1", Fn: "a.mp4", Fc: "1", FS: 10, Sha1: strings.Repeat("a", 40)}
++	pages := open115.Batch{"": {f}}
++	rev := batchRevision("/r", pages)
++	if rev != batchRevision("/r", pages) || rev == batchRevision("/other", pages) {
++		t.Fatal("unstable revision")
++	}
++	f.Sha1 = strings.Repeat("b", 40)
++	if rev == batchRevision("/r", pages) {
++		t.Fatal("missed same-size replacement")
++	}
++}
 diff --git a/server/router.go b/server/router.go
-index 87ac64c..8d9fe9e 100644
+index 87ac64c..392499d 100644
 --- a/server/router.go
 +++ b/server/router.go
-@@ -238,6 +238,7 @@ func admin(g *gin.RouterGroup) {
+@@ -238,6 +238,8 @@ func admin(g *gin.RouterGroup) {
  
  	scan := g.Group("/scan")
  	scan.POST("/start", handles.StartManualScan)
 +	scan.POST("/batch", handles.BatchScan)
++	scan.POST("/batch/units", handles.BatchScanUnits)
  	scan.POST("/stop", handles.StopManualScan)
  	scan.GET("/progress", handles.GetManualScanProgress)
  

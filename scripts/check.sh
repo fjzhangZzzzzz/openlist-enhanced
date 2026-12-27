@@ -53,3 +53,5 @@ done
 docker exec "$id" wget -qO- http://127.0.0.1:5244/api/public/settings | jq -e '.code==200' >/dev/null
 docker exec "$id" wget -qO- --header='Content-Type: application/json' --post-data='{"path":"/example"}' \
   http://127.0.0.1:5244/api/admin/scan/batch | jq -e '.code==401 or .code==403' >/dev/null
+docker exec "$id" wget -qO- --header='Content-Type: application/json' --post-data='{"path":"/example"}' \
+  http://127.0.0.1:5244/api/admin/scan/batch/units | jq -e '.code==401 or .code==403' >/dev/null

@@ -1,6 +1,6 @@
 # OpenList Enhanced
 
-Independent linux/amd64 build of [OpenList](https://github.com/OpenListTeam/OpenList). The distribution adds a synchronous admin scan for shallow 115 Open trees with one matching local STRM storage in Update mode. Regular API requests and background scans keep their usual behavior. No schedules or new credentials are required.
+Independent linux/amd64 build of [OpenList](https://github.com/OpenListTeam/OpenList). The distribution adds synchronous admin scans for 115 Open trees with one matching local STRM storage in Update mode. Regular API requests and background scans keep their usual behavior. No schedules or new credentials are required.
 
 ## Using a release
 
@@ -19,6 +19,15 @@ Send an authenticated administrator `POST /api/admin/scan/batch` with JSON such 
 The usual response envelope contains `data.content`, an array of directory records with `path`, `total` and `content`. Each entry contains `name`, `is_dir`, `size` and `hash_info`. `data.total` counts records, `obj_count` counts entries and `is_done` marks completion. No signed links or provider tokens are returned.
 
 Two fresh passes compare parent and file identities, names, sizes and SHA1 values. The endpoint handles files directly under the root or one level below it. More complex parent maps, empty children and listings over 5,000 items use code 501 before writing. Only that result allows immediate fallback to ordinary traversal. Busy, ambiguous, changing, unavailable or interrupted scans fail closed. A write error can leave partial local output. Always check generated files and independently verify missing sources before removal. The provider offers no transactional snapshot. Nested empty directories can be invisible in recursive file listings. The batch path never prunes local data or inserts inferred directories into the normal listing cache.
+
+## Selective refresh
+
+Use the separate admin endpoint `POST /api/admin/scan/batch/units` for both requests. Never submit a selection to the original endpoint. Older servers may ignore the selection and refresh the entire library.
+
+1. Send `{"path":"/cloud/library","refresh":false}`. A successful response includes the complete file listing in the format above and an opaque `data.revision`. This operation does not prepare or write local output.
+2. Send `{"path":"/cloud/library","refresh":true,"revision":"<returned revision>","units":["Series A","Series B"]}`. Use one to 100 unique direct child names. The empty string selects only files directly under the root. Each selected directory includes its descendants. The server repeats both passes and checks the revision before any write. Code 409 means the scan was busy or the revision changed. On success, check `data.refreshed` against the requested units and verify local files separately. The response still includes the full listing.
+
+The driver lists apparently empty direct children individually. When files have unknown parents, it uses the provider's path as a hint and checks the branch from a known direct child. Directory and recursive file results must agree. Each pass permits up to 24 extra requests, 32 levels and 5,000 entries per listing. The existing 90 second deadline applies. A fully empty root is unsupported. Empty branches below populated directories may be invisible. Never use this file inventory as proof of deletion. After interruption, check local output before retrying.
 
 ## Corresponding source and license
 
