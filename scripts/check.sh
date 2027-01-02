@@ -30,7 +30,22 @@ echo "$WEB_SHA256  $web" | sha256sum -c -
 tar -xzf "$web" -C public/dist
 test -s public/dist/index.html
 export GOTOOLCHAIN=local
-go test -mod=readonly -tags=jsoniter ./drivers/115_open ./drivers/strm ./internal/op ./server/handles
+# 使用 go.sum 校验的固定 SDK 副本，保持共享模块缓存只读。
+sdk=github.com/OpenListTeam/115-sdk-go
+test "$(go list -mod=readonly -m -f '{{.Version}}' "$sdk")" = v0.2.6
+sdk_dir=$(go mod download -json "$sdk" | jq -er '.Dir')
+mkdir ../sdk
+cp -R "$sdk_dir/." ../sdk/
+chmod -R u+w ../sdk
+(
+  cd ../sdk
+  git init --quiet
+  git apply --check ../../sdk-115.patch
+  git apply ../../sdk-115.patch
+  go test -mod=readonly . -run '^TestOfflineTaskListRespUnmarshalFractionalPercentDone$'
+)
+go mod edit -replace "$sdk=../sdk"
+go test -mod=readonly -tags=jsoniter ./internal/offline_download/115_open ./internal/offline_download/tool ./drivers/115_open ./drivers/strm ./internal/op ./server/handles
 conf=github.com/OpenListTeam/OpenList/v4/internal/conf
 flags="-w -s -X $conf.Version=$VERSION -X $conf.WebVersion=$VERSION -X $conf.GitCommit=$rev -X $conf.GitAuthor=OpenList-Enhanced"
 CGO_ENABLED=1 CC=musl-gcc go build -buildvcs=false -trimpath -mod=readonly -tags=jsoniter \
