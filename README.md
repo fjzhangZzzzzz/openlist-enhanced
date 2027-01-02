@@ -2,6 +2,12 @@
 
 Independent linux/amd64 build of [OpenList](https://github.com/OpenListTeam/OpenList). The distribution adds synchronous admin scans for 115 Open trees with one matching local STRM storage in Update mode. Regular API requests and background scans keep their usual behavior. No schedules or new credentials are required.
 
+## 115 Open 云下载
+
+针对 [OpenList #2954](https://github.com/OpenListTeam/OpenList/issues/2954)，构建时应用 [115 SDK PR #9](https://github.com/OpenListTeam/115-sdk-go/pull/9) 的小数进度修复和 [OpenList 社区补丁](https://github.com/jiandongchen/OpenList/commit/7f7396c3) 的新任务可见性处理。两份上游改动来自 jiandongchen。SDK 基线为 v0.2.6，原许可证为 Apache-2.0。
+
+调用 `POST /api/fs/add_offline_download` 时，使用 `115 Open` 的调用方可指定布尔字段 `no_auto_retry: true`。状态查询仍按原策略轮询，失败后不再由任务调度器自动重跑整个提交。其他工具和默认请求沿用原策略。人工重试仍可能重复提交。收到 10008 或查询失败时应先核对原回执及交付目录，不能据此认定文件已经交付。
+
 ## Using a release
 
 Check the [published release](https://github.com/fjzhangZzzzzz/openlist-enhanced/releases/latest), verify SHA256SUMS and the registry manifest, and use the digest in release.json. The image retains the base image's entrypoint, UID, data directory and web UI. Back up your data and check upstream migrations before upgrading.
